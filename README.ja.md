@@ -91,7 +91,7 @@ Claude Code では公開版のプラグイン、`npx`、またはビルド済み
 | `generate_image` | テキストの指示から新しい画像を生成します。 |
 | `edit_image` | `imagePath` で指定した既存画像を編集します。`referenceImages` で追加の参考画像のパスを配列として指定できます。 |
 | `continue_editing` | 同じ MCP セッションで最後に生成・編集した画像を引き続き編集します。`imagePath` の指定は不要です。 |
-| `get_configuration_status` | バックエンド、認証設定、モデル、保存先をローカルで確認します。 |
+| `get_configuration_status` | バックエンド、認証設定、既定モデル、選択できるモデル一覧、保存先をローカルで確認します。 |
 | `get_last_image_info` | 同じ MCP セッションで最後に生成・編集した画像の保存先とファイルサイズを表示します。 |
 
 ### 画像ツールの主な引数
@@ -99,9 +99,10 @@ Claude Code では公開版のプラグイン、`npx`、またはビルド済み
 | 引数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `prompt` | 必須 | 生成や編集の指示です。 |
+| `model` | `NANO_BANANA_MODEL` | 今回の呼び出しで使う画像モデルの正式 ID です。 |
 | `aspectRatio` | `1:1` | 縦横比です。`16:9` や `9:16` など、モデルが対応する比率を指定できます。 |
-| `resolution` | `1K` | `1K`、`2K`、`4K` から選べます。 |
-| `thinking` | `minimal` | `minimal` または `high` を指定できます。対応するモデルで反映されます。 |
+| `resolution` | `1K` | モデルに応じて `512`、`1K`、`2K`、`4K` から選べます。 |
+| `thinking` | モデルの既定値 | モデルに応じて `minimal`、`medium`、`high` を指定できます。 |
 | `numberOfImages` | `1` | `generate_image` で 1〜4 枚を生成します。複数枚を指定すると、枚数分の API リクエストを送ります。 |
 | `returnInlineImage` | `true` | `false` にすると、画像データを返さず、保存先をテキストで返します。 |
 
@@ -117,7 +118,19 @@ Claude Code では公開版のプラグイン、`npx`、またはビルド済み
 | `NANO_BANANA_OUTPUT_DIR` | `./generated_imgs` | 画像の保存先です。相対パスは MCP プロセスの作業ディレクトリが基準です。 |
 | `NANO_BANANA_INLINE_IMAGE` | `true` | ツール呼び出しで `returnInlineImage` を省略した場合の既定値です。 |
 
-モデル ID が `-image` または `-image-preview` で終わる場合、サーバーは解像度と縦横比を API に送ります。該当する Gemini 3.x モデルには `thinking` の設定も送ります。
+## 呼び出しごとにモデルを切り替える
+
+たとえば Codex に「直前の画像を `gemini-3-pro-image` の `2K` で編集して」と頼むと、`continue_editing` の `model` と `resolution` で指定できます。サーバーの再起動は不要です。次の呼び出しで `model` を省略すると、`NANO_BANANA_MODEL` の既定モデルが使われます。
+
+| モデル ID | 解像度 | 思考レベル |
+| --- | --- | --- |
+| `gemini-3.1-flash-image` | `512`、`1K`、`2K`、`4K` | `minimal`、`high` |
+| `gemini-nano-banana-2.1` | `1K`、`2K`、`4K` | `minimal`、`medium`、`high` |
+| `gemini-3.1-flash-lite-image` | `1K` | `minimal`、`high` |
+| `gemini-3-pro-image` | `1K`、`2K`、`4K` | `high` |
+| `gemini-2.5-flash-image` | `1K` 固定 | `thinking` を省略 |
+
+Vertex AI の `global` では表の5モデルを選べます。サーバーはロケーション、解像度、縦横比、思考レベル、編集に渡す画像の枚数を API 呼び出し前に確認します。`get_configuration_status` の一覧は公式資料に基づくもので、プロジェクトごとの利用権限は確認しません。 [Google の画像モデル一覧](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) · [思考レベルの仕様](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 
 ## 開発とライセンス
 

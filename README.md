@@ -115,9 +115,10 @@ Generate a new image from a text prompt.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `prompt` | string | (required) | Text prompt for the image |
+| `model` | string | `NANO_BANANA_MODEL` | Optional image model ID for this call |
 | `aspectRatio` | string | `"1:1"` | Aspect ratio (e.g. "16:9", "9:16") |
-| `resolution` | string | `"1K"` | `1K`, `2K`, or `4K` |
-| `thinking` | string | `"minimal"` | `minimal` or `high` |
+| `resolution` | string | `"1K"` | Model-dependent: `512`, `1K`, `2K`, or `4K` |
+| `thinking` | string | Model default | Model-dependent: `minimal`, `medium`, or `high` |
 | `numberOfImages` | number | `1` | 1–4 |
 | `returnInlineImage` | boolean | `true` | If false, return only file path |
 
@@ -138,7 +139,7 @@ Continue editing the last generated/edited image. Same parameters as `edit_image
 
 ### `get_configuration_status`
 
-Check the backend, authentication settings, active model, and output settings locally.
+Check the backend, authentication settings, default model, supported model overrides, and output settings locally.
 
 ### `get_last_image_info`
 
@@ -156,15 +157,19 @@ Get path and size of the last generated image.
 | `NANO_BANANA_OUTPUT_DIR` | `./generated_imgs` | Image save directory |
 | `NANO_BANANA_INLINE_IMAGE` | `true` | Default for `returnInlineImage` |
 
-## Capability Gating
+## Choosing a model per call
 
-The server auto-detects model capabilities:
+Pass `model` to `generate_image`, `edit_image`, or `continue_editing`. For example, `{"prompt":"Refine the lettering","model":"gemini-3-pro-image","resolution":"2K"}` edits the last image when passed to `continue_editing`. Omitting `model` on the next call uses `NANO_BANANA_MODEL` again.
 
-- **Image models** (`*-image`, `*-image-preview`): get `imageConfig` (resolution, aspect ratio)
-- **Gemini 3.x image models**: also get `thinkingConfig`
-- **Other models**: basic config only
+| Model ID | Resolutions | Thinking levels |
+| --- | --- | --- |
+| `gemini-3.1-flash-image` | `512`, `1K`, `2K`, `4K` | `minimal`, `high` |
+| `gemini-nano-banana-2.1` | `1K`, `2K`, `4K` | `minimal`, `medium`, `high` |
+| `gemini-3.1-flash-lite-image` | `1K` | `minimal`, `high` |
+| `gemini-3-pro-image` | `1K`, `2K`, `4K` | `high` |
+| `gemini-2.5-flash-image` | `1K` (fixed) | Omit `thinking` |
 
-This means you can use `NANO_BANANA_MODEL=gemini-2.5-flash-image` and it will send `imageConfig` but skip `thinkingConfig`.
+All five are available at Vertex AI's `global` endpoint. The server checks the documented location, resolution, aspect ratio, thinking level, and edit image count before calling Google. `get_configuration_status` uses the server's built-in catalog and does not test whether your project can access a model. [Google's image model list](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) · [Thinking levels](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 
 ## Claude Code Plugin
 

@@ -42,7 +42,7 @@ for (const backend of ["vertex", "gemini"] as const) {
         "generate_image", "edit_image", "continue_editing", "get_configuration_status", "get_last_image_info",
       ]);
       const status = JSON.stringify(await client.callTool({ name: "get_configuration_status" }));
-      assert.match(status, /Model: gemini-3\.1-flash-image/);
+      assert.match(status, /Default model: gemini-3\.1-flash-image/);
       assert.doesNotMatch(status, /fake-(api-key|adc)/);
       if (backend === "vertex") {
         assert.match(status, /Vertex AI.*test-project.*Location: global.*ADC, not verified/);
@@ -87,6 +87,99 @@ it("reports a missing Vertex project before attempting an image request", async 
       client.callTool({ name: "generate_image", arguments: { prompt: "generate" } }),
       /Set GOOGLE_CLOUD_PROJECT/,
     );
+  } finally {
+    await client.close();
+  }
+});
+
+it("switches Vertex image models per call and validates model-specific settings", async () => {
+  const output = await mkdtemp(path.join(tmpdir(), "nano-banana-models-"));
+  const client = new Client({ name: "model-switch-test", version: "1.0.0" });
+  const transport = startServer({
+    NANO_BANANA_BACKEND: "vertex",
+    GOOGLE_CLOUD_PROJECT: "test-project",
+    GOOGLE_CLOUD_LOCATION: "global",
+    NANO_BANANA_MODEL: "gemini-3.1-flash-lite-image",
+    NANO_BANANA_OUTPUT_DIR: output,
+  });
+  let stderr = "";
+  transport.stderr?.on("data", (data) => { stderr += data.toString(); });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    for (const name of ["generate_image", "edit_image", "continue_editing"]) {
+      const schema = tools.find((tool) => tool.name === name)?.inputSchema;
+      assert.ok(schema?.properties?.model);
+      assert.ok(!schema.required?.includes("model"));
+    }
+    const status = JSON.stringify(await client.callTool({ name: "get_configuration_status" }));
+    assert.match(status, /Default model: gemini-3\.1-flash-lite-image/);
+    assert.match(status, /gemini-nano-banana-2\.1 \| Resolution: 1K, 2K, 4K \| Thinking: minimal, medium, high/);
+
+    await client.callTool({
+      name: "generate_image",
+      arguments: { prompt: "switch-generate", model: "gemini-nano-banana-2.1", resolution: "2K", aspectRatio: "1:8" },
+    });
+    const [filename] = await readdir(output);
+    const imagePath = path.join(output, filename);
+    await client.callTool({
+      name: "edit_image",
+      arguments: { prompt: "switch-edit", imagePath, model: "gemini-3-pro-image", resolution: "4K" },
+    });
+    await client.callTool({
+      name: "continue_editing",
+      arguments: { prompt: "switch-continue", model: "gemini-2.5-flash-image" },
+    });
+    await client.callTool({ name: "continue_editing", arguments: { prompt: "switch-default" } });
+    await client.callTool({
+      name: "generate_image",
+      arguments: { prompt: "switch-small", model: "gemini-3.1-flash-image", resolution: "512" },
+    });
+
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid", model: "gemini-3.1-pro" },
+    }), /Unsupported image model/);
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid", resolution: "2K" },
+    }), /Unsupported resolution.*Use: 1K/);
+    await assert.rejects(client.callTool({
+      name: "continue_editing",
+      arguments: { prompt: "invalid", model: "gemini-3-pro-image", thinking: "minimal" },
+    }), /Unsupported thinking level.*Use: high/);
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid", model: "gemini-2.5-flash-image", aspectRatio: "1:8" },
+    }), /Unsupported aspect ratio/);
+    await assert.rejects(client.callTool({
+      name: "edit_image",
+      arguments: { prompt: "invalid", imagePath, model: "gemini-2.5-flash-image", referenceImages: [imagePath, imagePath, imagePath] },
+    }), /accepts at most 3 input images/);
+    assert.equal((await readdir(output)).length, 5);
+    assert.equal(stderr, "");
+  } catch (error) {
+    assert.fail(`${error}\n${stderr}`);
+  } finally {
+    await client.close();
+    for (const filename of await readdir(output)) await unlink(path.join(output, filename));
+    await rmdir(output);
+  }
+});
+
+it("filters the Vertex catalog by location and rejects an unavailable default", async () => {
+  const client = new Client({ name: "model-location-test", version: "1.0.0" });
+  try {
+    await client.connect(startServer({
+      NANO_BANANA_BACKEND: "vertex",
+      NANO_BANANA_MODEL: "gemini-3-pro-image",
+      GOOGLE_CLOUD_PROJECT: "test-project",
+      GOOGLE_CLOUD_LOCATION: "us",
+    }));
+    const status = JSON.stringify(await client.callTool({ name: "get_configuration_status" }));
+    assert.match(status, /Default model is unavailable/);
+    assert.match(status, /- gemini-3\.1-flash-image/);
+    assert.doesNotMatch(status, /- gemini-3-pro-image/);
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid" },
+    }), /gemini-3-pro-image is unavailable at Vertex AI location us/);
   } finally {
     await client.close();
   }

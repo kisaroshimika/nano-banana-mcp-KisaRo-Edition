@@ -15,6 +15,7 @@ import { ApiError, GoogleGenAI, Modality, ThinkingLevel } from "@google/genai";
 import type { ContentListUnion, GenerateContentConfig, Part } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
+import { getImageModel, listImageModels } from "./image-models.js";
 import { VERSION } from "./version.js";
 
 // ---------------------------------------------------------------------------
@@ -25,8 +26,13 @@ const DEFAULT_MODEL = "gemini-3.1-flash-image";
 const IMAGE_MODEL_PATTERN = /-image(-preview)?$/;
 const GEMINI_3X_PATTERN = /gemini-3\./;
 
-const VALID_RESOLUTIONS = new Set(["1K", "2K", "4K"]);
-const VALID_THINKING = new Set(["minimal", "high"]);
+const LEGACY_RESOLUTIONS = ["1K", "2K", "4K"];
+const LEGACY_THINKING = ["minimal", "high"];
+const THINKING_LEVELS = new Map([
+  ["minimal", ThinkingLevel.MINIMAL],
+  ["medium", ThinkingLevel.MEDIUM],
+  ["high", ThinkingLevel.HIGH],
+]);
 const ALLOWED_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const MAX_IMAGE_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 const MAX_NUMBER_OF_IMAGES = 4;
@@ -39,9 +45,10 @@ interface SavedImage {
 }
 
 interface ImageParams {
+  modelId: string;
   aspectRatio: string;
-  resolution: string;
-  thinking: string;
+  imageSize?: string;
+  thinkingLevel?: ThinkingLevel;
   numberOfImages: number;
   returnInlineImage: boolean;
 }
@@ -50,7 +57,7 @@ interface ImageParams {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function getModelId(): string {
+function getDefaultModelId(): string {
   return process.env.NANO_BANANA_MODEL || DEFAULT_MODEL;
 }
 
@@ -69,7 +76,7 @@ function getVertexLocation(): string {
 }
 
 function isImageModel(modelId: string): boolean {
-  return IMAGE_MODEL_PATTERN.test(modelId);
+  return getImageModel(modelId) !== undefined || IMAGE_MODEL_PATTERN.test(modelId);
 }
 
 function supportsThinking(modelId: string): boolean {
@@ -111,7 +118,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-async function validateImagePath(filePath: string): Promise<void> {
+async function validateImagePath(filePath: string, maxFileSize: number): Promise<void> {
   const ext = path.extname(filePath).toLowerCase();
   if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
     throw new McpError(
@@ -131,10 +138,10 @@ async function validateImagePath(filePath: string): Promise<void> {
     throw new McpError(ErrorCode.InvalidParams, `Not a file: ${filePath}`);
   }
 
-  if (stat.size > MAX_IMAGE_FILE_SIZE) {
+  if (stat.size > maxFileSize) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `File too large (${formatBytes(stat.size)}). Max: ${formatBytes(MAX_IMAGE_FILE_SIZE)}`,
+      `File too large (${formatBytes(stat.size)}). Max: ${formatBytes(maxFileSize)}`,
     );
   }
 }
@@ -144,20 +151,23 @@ async function validateImagePath(filePath: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 const imageParamProperties = {
+  model: {
+    type: "string" as const,
+    description: "Official image model ID for this call. Defaults to NANO_BANANA_MODEL. See get_configuration_status for supported IDs.",
+  },
   aspectRatio: {
     type: "string" as const,
-    description: "Aspect ratio (e.g. \"1:1\", \"16:9\", \"9:16\", \"4:3\", \"3:4\"). Passed through to API.",
+    description: "Aspect ratio (e.g. 1:1, 16:9, 9:16). Supported ratios depend on the model.",
     default: "1:1",
   },
   resolution: {
     type: "string" as const,
-    description: "Image resolution: \"1K\", \"2K\", or \"4K\".",
+    description: "Image resolution: 512, 1K, 2K, or 4K, depending on the model.",
     default: "1K",
   },
   thinking: {
     type: "string" as const,
-    description: "Thinking level: \"minimal\" or \"high\". Higher thinking improves complex prompts.",
-    default: "minimal",
+    description: "Thinking level: minimal, medium, or high, depending on the model. Omit to use the model's default.",
   },
   numberOfImages: {
     type: "number" as const,
@@ -285,7 +295,7 @@ class NanoBanana2MCP {
         },
         {
           name: "get_configuration_status",
-          description: "Check the backend, authentication settings, and active model without making an API request",
+          description: "Check the backend, authentication settings, default model, and supported image models without making an API request",
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
         },
         {
@@ -330,23 +340,51 @@ class NanoBanana2MCP {
   // -------------------------------------------------------------------------
 
   private extractImageParams(args: Record<string, unknown>): ImageParams {
-    const aspectRatio = (args.aspectRatio as string) || "1:1";
-    const resolution = (args.resolution as string) || "1K";
-    const thinking = (args.thinking as string) || "minimal";
+    const location = getBackend() === "vertex" ? getVertexLocation() : undefined;
+    const modelId = args.model === undefined ? getDefaultModelId() : args.model;
+    if (typeof modelId !== "string" || !modelId) {
+      throw new McpError(ErrorCode.InvalidParams, "model must be a non-empty image model ID.");
+    }
+    const model = getImageModel(modelId);
+    if (!model && (location !== undefined || args.model !== undefined)) {
+      throw new McpError(ErrorCode.InvalidParams, "Unsupported image model. See get_configuration_status for supported model IDs.");
+    }
+    if (location !== undefined && !model?.locations.includes(location)) {
+      throw new McpError(ErrorCode.InvalidParams, `${modelId} is unavailable at Vertex AI location ${location}.`);
+    }
+
+    const aspectRatio = (args.aspectRatio === undefined ? "1:1" : args.aspectRatio) as string;
+    const resolution = (args.resolution === undefined ? "1K" : args.resolution) as string;
+    const defaultThinking = model ? model.defaultThinking : "minimal";
+    const thinking = (args.thinking === undefined ? defaultThinking : args.thinking) as string | undefined;
     const raw = Math.round(Number(args.numberOfImages) || 1);
     const numberOfImages = Math.min(Math.max(raw, 1), MAX_NUMBER_OF_IMAGES);
     const returnInlineImage = resolveInlineImage(
       args.returnInlineImage === undefined ? undefined : Boolean(args.returnInlineImage),
     );
 
-    if (!VALID_RESOLUTIONS.has(resolution)) {
-      throw new McpError(ErrorCode.InvalidParams, `Invalid resolution "${resolution}". Use: ${[...VALID_RESOLUTIONS].join(", ")}`);
+    const supportedResolutions = model?.resolutions ?? LEGACY_RESOLUTIONS;
+    if (!supportedResolutions.includes(resolution)) {
+      throw new McpError(ErrorCode.InvalidParams, `Unsupported resolution for ${modelId}. Use: ${supportedResolutions.join(", ")}.`);
     }
-    if (!VALID_THINKING.has(thinking)) {
-      throw new McpError(ErrorCode.InvalidParams, `Invalid thinking "${thinking}". Use: ${[...VALID_THINKING].join(", ")}`);
+    if (model && !model.aspectRatios.includes(aspectRatio)) {
+      throw new McpError(ErrorCode.InvalidParams, `Unsupported aspect ratio for ${modelId}. Use: ${model.aspectRatios.join(", ")}.`);
     }
+    const supportedThinking = model?.thinkingLevels ?? LEGACY_THINKING;
+    if (thinking !== undefined && !supportedThinking.includes(thinking)) {
+      const hint = supportedThinking.length ? `Use: ${supportedThinking.join(", ")}.` : "Omit the thinking argument.";
+      throw new McpError(ErrorCode.InvalidParams, `Unsupported thinking level for ${modelId}. ${hint}`);
+    }
+    const thinkingLevel = thinking && (model || supportsThinking(modelId)) ? THINKING_LEVELS.get(thinking) : undefined;
 
-    return { aspectRatio, resolution, thinking, numberOfImages, returnInlineImage };
+    return {
+      modelId,
+      aspectRatio,
+      imageSize: model?.fixedResolution ? undefined : resolution,
+      thinkingLevel,
+      numberOfImages,
+      returnInlineImage,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -358,23 +396,11 @@ class NanoBanana2MCP {
     params: ImageParams,
   ) {
     const genAI = this.initGenAI();
-    const modelId = getModelId();
-    const imageModel = isImageModel(modelId);
-    const thinkingSupported = supportsThinking(modelId);
-
+    const { modelId, aspectRatio, imageSize, thinkingLevel } = params;
     const config: GenerateContentConfig = {
       responseModalities: [Modality.IMAGE],
-      ...(imageModel && {
-        imageConfig: {
-          aspectRatio: params.aspectRatio,
-          imageSize: params.resolution,
-        },
-      }),
-      ...(thinkingSupported && {
-        thinkingConfig: {
-          thinkingLevel: params.thinking === "high" ? ThinkingLevel.HIGH : ThinkingLevel.MINIMAL,
-        },
-      }),
+      ...(isImageModel(modelId) && { imageConfig: { aspectRatio, imageSize } }),
+      ...(thinkingLevel && { thinkingConfig: { thinkingLevel } }),
     };
 
     try {
@@ -485,10 +511,15 @@ class NanoBanana2MCP {
     if (!imagePath) throw new McpError(ErrorCode.InvalidParams, "imagePath is required");
     if (!prompt) throw new McpError(ErrorCode.InvalidParams, "prompt is required");
 
-    // Validate all image paths
+    const params = this.extractImageParams(args);
+    const model = getImageModel(params.modelId);
     const allPaths = [imagePath, ...referenceImages];
+    if (model && allPaths.length > model.maxInputImages) {
+      throw new McpError(ErrorCode.InvalidParams, `${params.modelId} accepts at most ${model.maxInputImages} input images, including the image to edit.`);
+    }
+    const maxFileSize = model?.maxInputImageBytes ?? MAX_IMAGE_FILE_SIZE;
     for (const p of allPaths) {
-      await validateImagePath(p);
+      await validateImagePath(p, maxFileSize);
     }
 
     // Build parts: images first, then text prompt
@@ -505,7 +536,6 @@ class NanoBanana2MCP {
     }
     parts.push({ text: prompt });
 
-    const params = this.extractImageParams(args);
     const response = await this.callGemini([{ role: "user", parts }], params);
 
     const saved = await this.processResponseSingle(response, "edited", "");
@@ -546,7 +576,8 @@ class NanoBanana2MCP {
 
   private getConfigurationStatus(): CallToolResult {
     const backend = getBackend();
-    const modelId = getModelId();
+    const modelId = getDefaultModelId();
+    const models = listImageModels(backend === "vertex" ? getVertexLocation() : undefined);
     const authSettings = backend === "vertex"
       ? [
           `Project: ${getVertexProject() || "NOT configured — set GOOGLE_CLOUD_PROJECT in MCP server env"}`,
@@ -557,9 +588,14 @@ class NanoBanana2MCP {
     const lines = [
       `Backend: ${backend === "vertex" ? "Vertex AI" : "Gemini Developer API"}`,
       ...authSettings,
-      `Model: ${modelId}`,
-      `Image model: ${isImageModel(modelId)}`,
-      `Thinking support: ${supportsThinking(modelId)}`,
+      `Default model: ${modelId}`,
+      ...(backend === "vertex" && !models.some(([id]) => id === modelId)
+        ? ["Default model is unavailable at the configured location. Set NANO_BANANA_MODEL or pass a supported model."]
+        : []),
+      "Supported image models for model overrides (project access not verified):",
+      ...models.map(([id, model]) =>
+        `- ${id} | Resolution: ${model.resolutions.join(", ")} | Thinking: ${model.thinkingLevels.join(", ") || "unsupported"}`),
+      ...(models.length ? [] : ["- None at the configured location."]),
       `Output dir: ${getOutputDir()}`,
       `Inline images: ${resolveInlineImage(undefined)}`,
     ];

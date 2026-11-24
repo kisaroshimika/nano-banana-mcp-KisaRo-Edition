@@ -115,7 +115,7 @@ Generate a new image from a text prompt.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `prompt` | string | (required) | Text prompt for the image |
-| `model` | string | `NANO_BANANA_MODEL` | Optional image model ID for this call |
+| `model` | string | `NANO_BANANA_MODEL` | Optional official model ID or registered alias for this call |
 | `aspectRatio` | string | `"1:1"` | Aspect ratio (e.g. "16:9", "9:16") |
 | `resolution` | string | `"1K"` | Model-dependent: `512`, `1K`, `2K`, or `4K` |
 | `thinking` | string | Model default | Model-dependent: `minimal`, `medium`, or `high` |
@@ -159,15 +159,17 @@ Get path and size of the last generated image.
 
 ## Choosing a model per call
 
-Pass `model` to `generate_image`, `edit_image`, or `continue_editing`. For example, `{"prompt":"Refine the lettering","model":"gemini-3-pro-image","resolution":"2K"}` edits the last image when passed to `continue_editing`. Omitting `model` on the next call uses `NANO_BANANA_MODEL` again.
+Pass `model` to `generate_image`, `edit_image`, or `continue_editing`. For example, `{"prompt":"Refine the lettering","model":"Nano Banana Pro","resolution":"2K"}` edits the last image when passed to `continue_editing`. Omitting `model` on the next call uses `NANO_BANANA_MODEL` again.
 
-| Model ID | Resolutions | Thinking levels |
-| --- | --- | --- |
-| `gemini-3.1-flash-image` | `512`, `1K`, `2K`, `4K` | `minimal`, `high` |
-| `gemini-nano-banana-2.1` | `1K`, `2K`, `4K` | `minimal`, `medium`, `high` |
-| `gemini-3.1-flash-lite-image` | `1K` | `minimal`, `high` |
-| `gemini-3-pro-image` | `1K`, `2K`, `4K` | `high` |
-| `gemini-2.5-flash-image` | `1K` (fixed) | Omit `thinking` |
+| Model name | Official ID | Resolutions | Thinking levels |
+| --- | --- | --- | --- |
+| Nano Banana 2 | `gemini-3.1-flash-image` | `512`, `1K`, `2K`, `4K` | `minimal`, `high` |
+| Nano Banana 2.1 | `gemini-nano-banana-2.1` | `1K`, `2K`, `4K` | `minimal`, `medium`, `high` |
+| Nano Banana 2 Lite | `gemini-3.1-flash-lite-image` | `1K` | `minimal`, `high` |
+| Nano Banana Pro | `gemini-3-pro-image` | `1K`, `2K`, `4K` | `high` |
+| Nano Banana (original) | `gemini-2.5-flash-image` | `1K` (fixed) | Omit `thinking` |
+
+Use `Nano Banana` for the original model. Registered Japanese aliases such as `なのばなな２`, `ナノバナナ２`, and `ばなな２` resolve to Nano Banana 2. The server normalizes spaces, letter case, character width, and hiragana/katakana before matching aliases. An unrecognized name returns the available names and IDs before any image request.
 
 All five are available at Vertex AI's `global` endpoint. The server checks the documented location, resolution, aspect ratio, thinking level, and edit image count before calling Google. `get_configuration_status` uses the server's built-in catalog and does not test whether your project can access a model. [Google's image model list](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) · [Thinking levels](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 

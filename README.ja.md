@@ -99,7 +99,7 @@ Claude Code では公開版のプラグイン、`npx`、またはビルド済み
 | 引数 | 既定値 | 説明 |
 | --- | --- | --- |
 | `prompt` | 必須 | 生成や編集の指示です。 |
-| `model` | `NANO_BANANA_MODEL` | 今回の呼び出しで使う画像モデルの正式 ID です。 |
+| `model` | `NANO_BANANA_MODEL` | 今回の呼び出しで使う画像モデルの正式 ID または登録済みの通称です。 |
 | `aspectRatio` | `1:1` | 縦横比です。`16:9` や `9:16` など、モデルが対応する比率を指定できます。 |
 | `resolution` | `1K` | モデルに応じて `512`、`1K`、`2K`、`4K` から選べます。 |
 | `thinking` | モデルの既定値 | モデルに応じて `minimal`、`medium`、`high` を指定できます。 |
@@ -120,15 +120,17 @@ Claude Code では公開版のプラグイン、`npx`、またはビルド済み
 
 ## 呼び出しごとにモデルを切り替える
 
-たとえば Codex に「直前の画像を `gemini-3-pro-image` の `2K` で編集して」と頼むと、`continue_editing` の `model` と `resolution` で指定できます。サーバーの再起動は不要です。次の呼び出しで `model` を省略すると、`NANO_BANANA_MODEL` の既定モデルが使われます。
+たとえば Codex に「直前の画像をナノバナナプロの `2K` で編集して」と頼むと、`continue_editing` の `model` と `resolution` で指定できます。サーバーの再起動は不要です。次の呼び出しで `model` を省略すると、`NANO_BANANA_MODEL` の既定モデルが使われます。
 
-| モデル ID | 解像度 | 思考レベル |
-| --- | --- | --- |
-| `gemini-3.1-flash-image` | `512`、`1K`、`2K`、`4K` | `minimal`、`high` |
-| `gemini-nano-banana-2.1` | `1K`、`2K`、`4K` | `minimal`、`medium`、`high` |
-| `gemini-3.1-flash-lite-image` | `1K` | `minimal`、`high` |
-| `gemini-3-pro-image` | `1K`、`2K`、`4K` | `high` |
-| `gemini-2.5-flash-image` | `1K` 固定 | `thinking` を省略 |
+| 通称 | 正式 ID | 解像度 | 思考レベル |
+| --- | --- | --- | --- |
+| Nano Banana 2 / ナノバナナ2 / ばなな2 | `gemini-3.1-flash-image` | `512`、`1K`、`2K`、`4K` | `minimal`、`high` |
+| Nano Banana 2.1 / ナノバナナ2.1 / ばなな2.1 | `gemini-nano-banana-2.1` | `1K`、`2K`、`4K` | `minimal`、`medium`、`high` |
+| Nano Banana 2 Lite / ナノバナナ2ライト | `gemini-3.1-flash-lite-image` | `1K` | `minimal`、`high` |
+| Nano Banana Pro / ナノバナナプロ | `gemini-3-pro-image` | `1K`、`2K`、`4K` | `high` |
+| Nano Banana / ナノバナナ / ナノバナナ初代 | `gemini-2.5-flash-image` | `1K` 固定 | `thinking` を省略 |
+
+ひらがな・カタカナ、全角・半角、英字の大文字・小文字、空白の違いは吸収します。たとえば「なのばなな２」「ナノバナナ２」「ばなな２」はすべて Nano Banana 2 です。「ばなな」や「最新版」など、登録済みの通称に一致しない指定は画像 API を呼ぶ前に候補一覧を返します。
 
 Vertex AI の `global` では表の5モデルを選べます。サーバーはロケーション、解像度、縦横比、思考レベル、編集に渡す画像の枚数を API 呼び出し前に確認します。`get_configuration_status` の一覧は公式資料に基づくもので、プロジェクトごとの利用権限は確認しません。 [Google の画像モデル一覧](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/image-generation) · [思考レベルの仕様](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking)
 

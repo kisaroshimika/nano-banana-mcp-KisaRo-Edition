@@ -1,4 +1,6 @@
 interface ImageModel {
+  name: string;
+  aliases: readonly string[];
   locations: readonly string[];
   resolutions: readonly string[];
   aspectRatios: readonly string[];
@@ -19,6 +21,8 @@ const flashThinking = ["minimal", "high"];
 // https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
 const imageModels = new Map<string, ImageModel>([
   ["gemini-3.1-flash-image", {
+    name: "Nano Banana 2",
+    aliases: ["なのばなな2", "ばなな2"],
     locations: ["global", "us", "eu"],
     resolutions: ["512", ...standardResolutions],
     aspectRatios: extendedRatios,
@@ -27,6 +31,8 @@ const imageModels = new Map<string, ImageModel>([
     maxInputImages: 14,
   }],
   ["gemini-nano-banana-2.1", {
+    name: "Nano Banana 2.1",
+    aliases: ["なのばなな2.1", "ばなな2.1"],
     locations: ["global"],
     resolutions: standardResolutions,
     aspectRatios: extendedRatios,
@@ -35,6 +41,8 @@ const imageModels = new Map<string, ImageModel>([
     maxInputImages: 14,
   }],
   ["gemini-3.1-flash-lite-image", {
+    name: "Nano Banana 2 Lite",
+    aliases: ["なのばなな2らいと", "ばなな2らいと", "なのばなな2lite", "ばなな2lite"],
     locations: ["global"],
     resolutions: ["1K"],
     aspectRatios: extendedRatios,
@@ -43,6 +51,8 @@ const imageModels = new Map<string, ImageModel>([
     maxInputImages: 14,
   }],
   ["gemini-3-pro-image", {
+    name: "Nano Banana Pro",
+    aliases: ["なのばななぷろ", "ばななぷろ", "なのばななpro", "ばななpro"],
     locations: ["global"],
     resolutions: standardResolutions,
     aspectRatios: extendedRatios,
@@ -51,6 +61,8 @@ const imageModels = new Map<string, ImageModel>([
     maxInputImages: 14,
   }],
   ["gemini-2.5-flash-image", {
+    name: "Nano Banana",
+    aliases: ["nano banana (初代)", "nano banana 初代", "なのばなな", "なのばなな初代", "なのばなな(初代)", "初代なのばなな", "ばなな初代", "初代ばなな"],
     locations: [
       "global",
       "us-central1", "us-east1", "us-east4", "us-east5", "us-south1", "us-west1", "us-west4",
@@ -64,6 +76,21 @@ const imageModels = new Map<string, ImageModel>([
     fixedResolution: true,
   }],
 ]);
+
+function normalizeModelAlias(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/gu, "")
+    .replace(/[ァ-ヶ]/gu, (kana) => String.fromCharCode(kana.charCodeAt(0) - 0x60));
+}
+
+const aliasesByName = new Map(
+  [...imageModels].flatMap(([id, model]) =>
+    [model.name, ...model.aliases].map((alias) => [normalizeModelAlias(alias), id] as const)),
+);
+
+export function resolveImageModelId(value: string): string | undefined {
+  const modelId = value.trim();
+  return imageModels.has(modelId) ? modelId : aliasesByName.get(normalizeModelAlias(value));
+}
 
 export function getImageModel(modelId: string): ImageModel | undefined {
   return imageModels.get(modelId);

@@ -6,6 +6,7 @@ import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { resolveImageModelId } from "../src/image-models.js";
 
 const mock = new URL("./mock-google.mjs", import.meta.url).href;
 const server = fileURLToPath(new URL("../src/index.ts", import.meta.url));
@@ -92,7 +93,22 @@ it("reports a missing Vertex project before attempting an image request", async 
   }
 });
 
-it("switches Vertex image models per call and validates model-specific settings", async () => {
+it("resolves registered model aliases and rejects ambiguous names", () => {
+  for (const [id, aliases] of [
+    ["gemini-2.5-flash-image", ["Nano Banana", "Ｎａｎｏ Ｂａｎａｎａ（初代）", "初代ナノバナナ"]],
+    ["gemini-3-pro-image", ["Nano Banana Pro", "ナノバナナＰｒｏ", "ばななぷろ"]],
+    ["gemini-3.1-flash-image", ["Nano Banana 2", "なのばなな２", "ナノバナナ２", "ばなな２", " ﾅﾉﾊﾞﾅﾅ ２ "]],
+    ["gemini-3.1-flash-lite-image", ["Nano Banana 2 Lite", "ナノバナナ２ライト"]],
+    ["gemini-nano-banana-2.1", ["Nano Banana 2.1", "ばなな２．１"]],
+  ] as const) {
+    for (const alias of [id, ...aliases]) assert.equal(resolveImageModelId(alias), id, alias);
+  }
+  for (const value of ["ばなな", "最新版", "ナノバナナスーパー", "ばなな２．１１", " "]) {
+    assert.equal(resolveImageModelId(value), undefined, value);
+  }
+});
+
+it("switches Vertex image models by alias or ID and validates model-specific settings", async () => {
   const output = await mkdtemp(path.join(tmpdir(), "nano-banana-models-"));
   const client = new Client({ name: "model-switch-test", version: "1.0.0" });
   const transport = startServer({
@@ -114,21 +130,21 @@ it("switches Vertex image models per call and validates model-specific settings"
     }
     const status = JSON.stringify(await client.callTool({ name: "get_configuration_status" }));
     assert.match(status, /Default model: gemini-3\.1-flash-lite-image/);
-    assert.match(status, /gemini-nano-banana-2\.1 \| Resolution: 1K, 2K, 4K \| Thinking: minimal, medium, high/);
+    assert.match(status, /Nano Banana 2\.1 \(gemini-nano-banana-2\.1\) \| Resolution: 1K, 2K, 4K \| Thinking: minimal, medium, high/);
 
     await client.callTool({
       name: "generate_image",
-      arguments: { prompt: "switch-generate", model: "gemini-nano-banana-2.1", resolution: "2K", aspectRatio: "1:8" },
+      arguments: { prompt: "switch-generate", model: "ばなな２．１", resolution: "2K", aspectRatio: "1:8" },
     });
     const [filename] = await readdir(output);
     const imagePath = path.join(output, filename);
     await client.callTool({
       name: "edit_image",
-      arguments: { prompt: "switch-edit", imagePath, model: "gemini-3-pro-image", resolution: "4K" },
+      arguments: { prompt: "switch-edit", imagePath, model: "ナノバナナＰｒｏ", resolution: "4K" },
     });
     await client.callTool({
       name: "continue_editing",
-      arguments: { prompt: "switch-continue", model: "gemini-2.5-flash-image" },
+      arguments: { prompt: "switch-continue", model: "Nano Banana（初代）" },
     });
     await client.callTool({ name: "continue_editing", arguments: { prompt: "switch-default" } });
     await client.callTool({
@@ -138,6 +154,12 @@ it("switches Vertex image models per call and validates model-specific settings"
 
     await assert.rejects(client.callTool({
       name: "generate_image", arguments: { prompt: "invalid", model: "gemini-3.1-pro" },
+    }), /Unsupported image model/);
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid", model: "ナノバナナスーパー" },
+    }), /Unsupported image model.*Nano Banana 2 \(gemini-3\.1-flash-image\).*Nano Banana Pro \(gemini-3-pro-image\)/);
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid", model: "" },
     }), /Unsupported image model/);
     await assert.rejects(client.callTool({
       name: "generate_image", arguments: { prompt: "invalid", resolution: "2K" },
@@ -175,10 +197,13 @@ it("filters the Vertex catalog by location and rejects an unavailable default", 
     }));
     const status = JSON.stringify(await client.callTool({ name: "get_configuration_status" }));
     assert.match(status, /Default model is unavailable/);
-    assert.match(status, /- gemini-3\.1-flash-image/);
-    assert.doesNotMatch(status, /- gemini-3-pro-image/);
+    assert.match(status, /- Nano Banana 2 \(gemini-3\.1-flash-image\)/);
+    assert.doesNotMatch(status, /- Nano Banana Pro/);
     await assert.rejects(client.callTool({
       name: "generate_image", arguments: { prompt: "invalid" },
+    }), /gemini-3-pro-image is unavailable at Vertex AI location us/);
+    await assert.rejects(client.callTool({
+      name: "generate_image", arguments: { prompt: "invalid", model: "Nano Banana Pro" },
     }), /gemini-3-pro-image is unavailable at Vertex AI location us/);
   } finally {
     await client.close();

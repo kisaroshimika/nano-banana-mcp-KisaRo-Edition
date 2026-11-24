@@ -15,7 +15,7 @@ import { ApiError, GoogleGenAI, Modality, ThinkingLevel } from "@google/genai";
 import type { ContentListUnion, GenerateContentConfig, Part } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
-import { getImageModel, listImageModels } from "./image-models.js";
+import { getImageModel, listImageModels, resolveImageModelId } from "./image-models.js";
 import { VERSION } from "./version.js";
 
 // ---------------------------------------------------------------------------
@@ -153,7 +153,7 @@ async function validateImagePath(filePath: string, maxFileSize: number): Promise
 const imageParamProperties = {
   model: {
     type: "string" as const,
-    description: "Official image model ID for this call. Defaults to NANO_BANANA_MODEL. See get_configuration_status for supported IDs.",
+    description: "Image model for this call. Accepts an official ID or an English or Japanese alias (e.g. Nano Banana Pro, ナノバナナ２, ばなな２). Pass the user's model name here. If it is unrecognized, ask the user to choose from the returned options. Omit only when the user did not request a model.",
   },
   aspectRatio: {
     type: "string" as const,
@@ -341,12 +341,17 @@ class NanoBanana2MCP {
 
   private extractImageParams(args: Record<string, unknown>): ImageParams {
     const location = getBackend() === "vertex" ? getVertexLocation() : undefined;
-    const modelId = args.model === undefined ? getDefaultModelId() : args.model;
-    if (typeof modelId !== "string" || !modelId) {
-      throw new McpError(ErrorCode.InvalidParams, "model must be a non-empty image model ID.");
+    if (args.model !== undefined && typeof args.model !== "string") {
+      throw new McpError(ErrorCode.InvalidParams, "model must be an image model alias or ID string.");
+    }
+    const modelId = args.model === undefined ? getDefaultModelId() : resolveImageModelId(args.model);
+    if (modelId === undefined) {
+      const choices = listImageModels(location).map(([id, model]) => `${model.name} (${id})`).join(", ");
+      const hint = choices ? `Choose a model: ${choices}.` : "No image models are available at the configured location.";
+      throw new McpError(ErrorCode.InvalidParams, `Unsupported image model. ${hint}`);
     }
     const model = getImageModel(modelId);
-    if (!model && (location !== undefined || args.model !== undefined)) {
+    if (!model && location !== undefined) {
       throw new McpError(ErrorCode.InvalidParams, "Unsupported image model. See get_configuration_status for supported model IDs.");
     }
     if (location !== undefined && !model?.locations.includes(location)) {
@@ -577,6 +582,7 @@ class NanoBanana2MCP {
   private getConfigurationStatus(): CallToolResult {
     const backend = getBackend();
     const modelId = getDefaultModelId();
+    const defaultModel = getImageModel(modelId);
     const models = listImageModels(backend === "vertex" ? getVertexLocation() : undefined);
     const authSettings = backend === "vertex"
       ? [
@@ -588,13 +594,13 @@ class NanoBanana2MCP {
     const lines = [
       `Backend: ${backend === "vertex" ? "Vertex AI" : "Gemini Developer API"}`,
       ...authSettings,
-      `Default model: ${modelId}`,
+      `Default model: ${modelId}${defaultModel ? ` (${defaultModel.name})` : ""}`,
       ...(backend === "vertex" && !models.some(([id]) => id === modelId)
         ? ["Default model is unavailable at the configured location. Set NANO_BANANA_MODEL or pass a supported model."]
         : []),
       "Supported image models for model overrides (project access not verified):",
       ...models.map(([id, model]) =>
-        `- ${id} | Resolution: ${model.resolutions.join(", ")} | Thinking: ${model.thinkingLevels.join(", ") || "unsupported"}`),
+        `- ${model.name} (${id}) | Resolution: ${model.resolutions.join(", ")} | Thinking: ${model.thinkingLevels.join(", ") || "unsupported"}`),
       ...(models.length ? [] : ["- None at the configured location."]),
       `Output dir: ${getOutputDir()}`,
       `Inline images: ${resolveInlineImage(undefined)}`,

@@ -11,7 +11,8 @@ import {
   ErrorCode,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { GoogleGenAI } from "@google/genai";
+import { ApiError, GoogleGenAI, Modality, ThinkingLevel } from "@google/genai";
+import type { ContentListUnion, GenerateContentConfig, Part } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
 import { VERSION } from "./version.js";
@@ -20,7 +21,7 @@ import { VERSION } from "./version.js";
 // Constants
 // ---------------------------------------------------------------------------
 
-const DEFAULT_MODEL = "gemini-3.1-flash-image-preview";
+const DEFAULT_MODEL = "gemini-3.1-flash-image";
 const IMAGE_MODEL_PATTERN = /-image(-preview)?$/;
 const GEMINI_3X_PATTERN = /gemini-3\./;
 
@@ -51,6 +52,20 @@ interface ImageParams {
 
 function getModelId(): string {
   return process.env.NANO_BANANA_MODEL || DEFAULT_MODEL;
+}
+
+function getBackend(): "gemini" | "vertex" {
+  const backend = process.env.NANO_BANANA_BACKEND || "gemini";
+  if (backend === "gemini" || backend === "vertex") return backend;
+  throw new McpError(ErrorCode.InvalidRequest, "NANO_BANANA_BACKEND must be gemini or vertex.");
+}
+
+function getVertexProject(): string {
+  return process.env.GOOGLE_CLOUD_PROJECT?.trim() || "";
+}
+
+function getVertexLocation(): string {
+  return process.env.GOOGLE_CLOUD_LOCATION?.trim() || "global";
 }
 
 function isImageModel(modelId: string): boolean {
@@ -178,6 +193,16 @@ class NanoBanana2MCP {
 
   private initGenAI(): GoogleGenAI {
     if (this.genAI) return this.genAI;
+    if (getBackend() === "vertex") {
+      const project = getVertexProject();
+      if (!project) {
+        throw new McpError(ErrorCode.InvalidRequest, "Set GOOGLE_CLOUD_PROJECT for the Vertex AI backend.");
+      }
+      // Explicit project and location take precedence over inherited API keys in the Node SDK.
+      this.genAI = new GoogleGenAI({ vertexai: true, project, location: getVertexLocation(), apiVersion: "v1" });
+      return this.genAI;
+    }
+
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       throw new McpError(
@@ -185,7 +210,7 @@ class NanoBanana2MCP {
         "GEMINI_API_KEY environment variable is required. Set it in your MCP server config.",
       );
     }
-    this.genAI = new GoogleGenAI({ apiKey });
+    this.genAI = new GoogleGenAI({ vertexai: false, apiKey });
     return this.genAI;
   }
 
@@ -260,7 +285,7 @@ class NanoBanana2MCP {
         },
         {
           name: "get_configuration_status",
-          description: "Check if Gemini API key is configured and which model is active",
+          description: "Check the backend, authentication settings, and active model without making an API request",
           inputSchema: { type: "object", properties: {}, additionalProperties: false },
         },
         {
@@ -293,7 +318,7 @@ class NanoBanana2MCP {
           if (error instanceof McpError) throw error;
           throw new McpError(
             ErrorCode.InternalError,
-            `Tool execution failed: ${error instanceof Error ? error.message : String(error)}`,
+            "Tool execution failed.",
           );
         }
       },
@@ -329,7 +354,7 @@ class NanoBanana2MCP {
   // -------------------------------------------------------------------------
 
   private async callGemini(
-    contents: string | Array<{ parts: Array<Record<string, unknown>> }>,
+    contents: ContentListUnion,
     params: ImageParams,
   ) {
     const genAI = this.initGenAI();
@@ -337,8 +362,8 @@ class NanoBanana2MCP {
     const imageModel = isImageModel(modelId);
     const thinkingSupported = supportsThinking(modelId);
 
-    const config: Record<string, unknown> = {
-      responseModalities: ["IMAGE"],
+    const config: GenerateContentConfig = {
+      responseModalities: [Modality.IMAGE],
       ...(imageModel && {
         imageConfig: {
           aspectRatio: params.aspectRatio,
@@ -347,16 +372,21 @@ class NanoBanana2MCP {
       }),
       ...(thinkingSupported && {
         thinkingConfig: {
-          thinkingLevel: params.thinking,
+          thinkingLevel: params.thinking === "high" ? ThinkingLevel.HIGH : ThinkingLevel.MINIMAL,
         },
       }),
     };
 
-    return genAI.models.generateContent({
-      model: modelId,
-      contents,
-      config,
-    });
+    try {
+      return await genAI.models.generateContent({ model: modelId, contents, config });
+    } catch (error) {
+      // SDK errors may contain headers, credential paths, or upstream response bodies.
+      const status = error instanceof ApiError && Number.isInteger(error.status) ? ` (HTTP ${error.status})` : "";
+      const hint = genAI.vertexai
+        ? "Check ADC, project access, and model availability."
+        : "Check the Gemini API key and model availability.";
+      throw new McpError(ErrorCode.InternalError, `Image request failed${status}. ${hint}`);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -462,7 +492,7 @@ class NanoBanana2MCP {
     }
 
     // Build parts: images first, then text prompt
-    const parts: Array<Record<string, unknown>> = [];
+    const parts: Part[] = [];
     for (const p of allPaths) {
       const data = await fs.readFile(p);
       const mime = extensionToMime(path.extname(p).toLowerCase());
@@ -476,7 +506,7 @@ class NanoBanana2MCP {
     parts.push({ text: prompt });
 
     const params = this.extractImageParams(args);
-    const response = await this.callGemini([{ parts }], params);
+    const response = await this.callGemini([{ role: "user", parts }], params);
 
     const saved = await this.processResponseSingle(response, "edited", "");
     if (saved.length === 0) {
@@ -515,10 +545,18 @@ class NanoBanana2MCP {
   // -------------------------------------------------------------------------
 
   private getConfigurationStatus(): CallToolResult {
-    const hasKey = !!process.env.GEMINI_API_KEY;
+    const backend = getBackend();
     const modelId = getModelId();
+    const authSettings = backend === "vertex"
+      ? [
+          `Project: ${getVertexProject() || "NOT configured — set GOOGLE_CLOUD_PROJECT in MCP server env"}`,
+          `Location: ${getVertexLocation()}`,
+          "Authentication: Application Default Credentials (ADC, not verified)",
+        ]
+      : [`API key: ${process.env.GEMINI_API_KEY ? "configured" : "NOT configured — set GEMINI_API_KEY in MCP server env"}`];
     const lines = [
-      `API key: ${hasKey ? "configured" : "NOT configured — set GEMINI_API_KEY in MCP server env"}`,
+      `Backend: ${backend === "vertex" ? "Vertex AI" : "Gemini Developer API"}`,
+      ...authSettings,
       `Model: ${modelId}`,
       `Image model: ${isImageModel(modelId)}`,
       `Thinking support: ${supportsThinking(modelId)}`,
@@ -606,4 +644,9 @@ class NanoBanana2MCP {
 }
 
 const server = new NanoBanana2MCP();
-server.run().catch(console.error);
+// The Gen AI SDK emits a debug message on stdout when project settings override an API key.
+console.debug = console.error;
+server.run().catch(() => {
+  console.error("Could not start the Nano Banana 2 MCP server.");
+  process.exitCode = 1;
+});

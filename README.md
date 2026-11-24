@@ -71,6 +71,39 @@ Then point your MCP config at `dist/index.js`:
 
 The tools will be available after restart.
 
+### Vertex AI with ADC on Windows (Codex)
+
+Use an existing Google Cloud project with the Vertex AI API enabled, billing configured, and permission to use Vertex AI. Install the Google Cloud CLI and set up [local Application Default Credentials](https://docs.cloud.google.com/docs/authentication/set-up-adc-local-dev-environment) from PowerShell under the same Windows account that runs Codex:
+
+```powershell
+gcloud auth application-default login
+gcloud auth application-default set-quota-project YOUR_PROJECT_ID
+```
+
+Setting the quota project in local ADC requires `serviceusage.services.use` on that project. For credentials created by `gcloud`, leave `GOOGLE_APPLICATION_CREDENTIALS` unset so ADC can use its standard Windows location. Keep credential files outside the repository.
+
+Run `npm ci` and `npm run build` in the cloned `vertex-ai` checkout. Add the following to your Codex `config.toml` and replace the project ID and paths as needed. The image tools ask for approval in Codex.
+
+```toml
+[mcp_servers.nano_banana_2_vertex]
+command = 'C:\Program Files\nodejs\node.exe'
+args = ['C:\LLM\MCP\nano-banana-2-mcp\dist\index.js']
+env_vars = ['APPDATA']
+default_tools_approval_mode = 'prompt'
+
+[mcp_servers.nano_banana_2_vertex.env]
+NANO_BANANA_BACKEND = 'vertex'
+GOOGLE_CLOUD_PROJECT = 'YOUR_PROJECT_ID'
+GOOGLE_CLOUD_LOCATION = 'global'
+NANO_BANANA_MODEL = 'gemini-3.1-flash-image'
+NANO_BANANA_OUTPUT_DIR = 'C:\LLM\_Temp\nano-banana-2\generated_imgs'
+
+[mcp_servers.nano_banana_2_vertex.tools.get_configuration_status]
+approval_mode = 'approve'
+```
+
+Restart Codex and call `get_configuration_status` to check that the server reports Vertex AI, your project, `global`, and the [Nano Banana 2 model ID](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-1-flash-image). This check runs locally and does not validate ADC or project access. `npm test` exercises both backends with mocked credentials and responses.
+
 ## Tools
 
 ### `generate_image`
@@ -103,7 +136,7 @@ Continue editing the last generated/edited image. Same parameters as `edit_image
 
 ### `get_configuration_status`
 
-Check API key, active model, and settings.
+Check the backend, authentication settings, active model, and output settings locally.
 
 ### `get_last_image_info`
 
@@ -113,8 +146,11 @@ Get path and size of the last generated image.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GEMINI_API_KEY` | (required) | Google Gemini API key |
-| `NANO_BANANA_MODEL` | `gemini-3.1-flash-image-preview` | Model ID override |
+| `NANO_BANANA_BACKEND` | `gemini` | `gemini` selects the Gemini Developer API and `vertex` selects Vertex AI with ADC |
+| `GEMINI_API_KEY` | (required in `gemini`) | Google Gemini API key |
+| `GOOGLE_CLOUD_PROJECT` | (required in `vertex`) | Google Cloud project ID for Vertex AI requests |
+| `GOOGLE_CLOUD_LOCATION` | `global` | Vertex AI endpoint location |
+| `NANO_BANANA_MODEL` | `gemini-3.1-flash-image` | Model ID override for either backend |
 | `NANO_BANANA_OUTPUT_DIR` | `./generated_imgs` | Image save directory |
 | `NANO_BANANA_INLINE_IMAGE` | `true` | Default for `returnInlineImage` |
 

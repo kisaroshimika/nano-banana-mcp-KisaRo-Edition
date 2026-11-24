@@ -1,6 +1,8 @@
 # nano-banana-2-mcp
 
-MCP server for Google Gemini image generation, upgraded for **Nano Banana 2** (`gemini-3.1-flash-image-preview`).
+[日本語 README](README.ja.md)
+
+MCP server for generating and editing images with **Nano Banana 2** (`gemini-3.1-flash-image`).
 
 A fork/rewrite of [ConechoAI/Nano-Banana-MCP](https://github.com/ConechoAI/Nano-Banana-MCP) with:
 

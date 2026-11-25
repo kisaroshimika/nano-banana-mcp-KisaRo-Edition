@@ -117,6 +117,19 @@ Claude Code では公開版のプラグイン、`npx`、またはビルド済み
 | `NANO_BANANA_MODEL` | `gemini-3.1-flash-image` | モデル ID を変更できます。 |
 | `NANO_BANANA_OUTPUT_DIR` | `./generated_imgs` | 画像の保存先です。相対パスは MCP プロセスの作業ディレクトリが基準です。 |
 | `NANO_BANANA_INLINE_IMAGE` | `true` | ツール呼び出しで `returnInlineImage` を省略した場合の既定値です。 |
+| `NANO_BANANA_HISTORY_DB` | 無効 | 画像履歴を記録する SQLite ファイルの絶対パスです。 |
+
+## 生成・編集の履歴を SQLite に残す
+
+Node.js 22.13 以降で、Codex の `config.toml` にある既存の `[mcp_servers.nano_banana_2_vertex.env]` セクションに次の１行を追加し、Codex を開き直してください。
+
+```toml
+NANO_BANANA_HISTORY_DB = 'C:\LLM\_LocalTools\MCP\nano-banana-2-mcp\history\nano-banana-history.sqlite3'
+```
+
+`get_configuration_status` で設定した保存先を確認できます。DB が作られるのは、最初の画像リクエストが入力検証を通過したときです。送信プロンプト、モデル、生成設定、入力画像の順番とパス、出力画像のパスを記録します。画像が０枚だった実行も残り、安全性フィルターの理由コードが返った場合はそのコードも保存します。プロンプトとローカルのファイルパスを含むため、DB は Git の管理対象外に置いてください。
+
+API を呼ぶ前に DB に書けない場合は、その回の画像処理を中止します。応答後に履歴の書き込みが失敗した場合は画像の保存を優先し、履歴が不完全であることを通知します。記録を止めるにはこの行を削除して Codex を開き直してください。作成済みの DB は残ります。
 
 ## 呼び出しごとにモデルを切り替える
 

@@ -12,9 +12,10 @@ import {
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import { ApiError, GoogleGenAI, Modality, ThinkingLevel } from "@google/genai";
-import type { ContentListUnion, GenerateContentConfig, Part } from "@google/genai";
+import type { Candidate, ContentListUnion, GenerateContentConfig, Part } from "@google/genai";
 import fs from "fs/promises";
 import path from "path";
+import type { HistoryInput, HistoryRun, HistoryStore, ImageResponseStatus, RunErrorKind, RunStatus } from "./history.js";
 import { getImageModel, listImageModels, resolveImageModelId } from "./image-models.js";
 import { VERSION } from "./version.js";
 
@@ -52,6 +53,8 @@ interface ImageParams {
   numberOfImages: number;
   returnInlineImage: boolean;
 }
+
+type ImageTool = "generate_image" | "edit_image" | "continue_editing";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -188,6 +191,7 @@ class NanoBanana2MCP {
   private server: Server;
   private genAI: GoogleGenAI | null = null;
   private lastImagePath: string | null = null;
+  private historyStore?: Promise<HistoryStore>;
 
   constructor() {
     this.server = new Server(
@@ -396,53 +400,72 @@ class NanoBanana2MCP {
   // Gemini API call
   // -------------------------------------------------------------------------
 
-  private async callGemini(
-    contents: ContentListUnion,
+  private async startHistory(
+    tool: ImageTool,
+    args: Record<string, unknown>,
+    prompt: string,
     params: ImageParams,
-  ) {
-    const genAI = this.initGenAI();
-    const { modelId, aspectRatio, imageSize, thinkingLevel } = params;
-    const config: GenerateContentConfig = {
-      responseModalities: [Modality.IMAGE],
-      ...(isImageModel(modelId) && { imageConfig: { aspectRatio, imageSize } }),
-      ...(thinkingLevel && { thinkingConfig: { thinkingLevel } }),
-    };
+    inputs: readonly HistoryInput[],
+  ): Promise<HistoryRun | undefined> {
+    const dbPath = process.env.NANO_BANANA_HISTORY_DB?.trim();
+    if (!dbPath) return;
+    if (!path.isAbsolute(dbPath) || (process.platform === "win32" && path.parse(dbPath).root.length === 1)) {
+      throw new McpError(ErrorCode.InvalidRequest, "Set NANO_BANANA_HISTORY_DB to an absolute SQLite file path.");
+    }
+    try {
+      this.historyStore ??= import("./history.js")
+        .then(({ openHistory }) => openHistory(path.normalize(dbPath)))
+        .catch((error: unknown) => {
+          this.historyStore = undefined;
+          throw error;
+        });
+      const store = await this.historyStore;
+      const backend = getBackend();
+      return store.startRun({
+        tool,
+        backend,
+        location: backend === "vertex" ? getVertexLocation() : undefined,
+        requestedModel: typeof args.model === "string" ? args.model : undefined,
+        modelId: params.modelId,
+        prompt,
+        requestedImages: typeof args.numberOfImages === "number" && Number.isFinite(args.numberOfImages)
+          ? args.numberOfImages : params.numberOfImages,
+        requestedOptions: JSON.stringify({
+          aspectRatio: typeof args.aspectRatio === "string" ? args.aspectRatio : undefined,
+          resolution: typeof args.resolution === "string" ? args.resolution : undefined,
+          thinking: typeof args.thinking === "string" ? args.thinking : undefined,
+          returnInlineImage: typeof args.returnInlineImage === "boolean" ? args.returnInlineImage : undefined,
+        }),
+        inputs,
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ERR_UNKNOWN_BUILTIN_MODULE") {
+        throw new McpError(ErrorCode.InternalError, "SQLite history requires Node.js 22.13 or newer. No image request was sent.");
+      }
+      throw new McpError(ErrorCode.InternalError,
+        "Could not initialize or write image history. Check NANO_BANANA_HISTORY_DB, file permissions, and schema version. No image request was sent.");
+    }
+  }
 
+  private async callGemini(
+    genAI: GoogleGenAI,
+    contents: ContentListUnion,
+    modelId: string,
+    config: GenerateContentConfig,
+    history: HistoryRun | undefined,
+    position: number,
+  ) {
     try {
       return await genAI.models.generateContent({ model: modelId, contents, config });
     } catch (error) {
       // SDK errors may contain headers, credential paths, or upstream response bodies.
-      const status = error instanceof ApiError && Number.isInteger(error.status) ? ` (HTTP ${error.status})` : "";
+      const status = error instanceof ApiError && Number.isInteger(error.status) ? error.status : null;
+      history?.recordApiError(position, status);
       const hint = genAI.vertexai
         ? "Check ADC, project access, and model availability."
         : "Check the Gemini API key and model availability.";
-      throw new McpError(ErrorCode.InternalError, `Image request failed${status}. ${hint}`);
+      throw new McpError(ErrorCode.InternalError, `Image request failed${status === null ? "" : ` (HTTP ${status})`}. ${hint}`);
     }
-  }
-
-  // -------------------------------------------------------------------------
-  // Image saving
-  // -------------------------------------------------------------------------
-
-  private async ensureOutputDir(): Promise<string> {
-    const dir = getOutputDir();
-    await fs.mkdir(dir, { recursive: true });
-    return dir;
-  }
-
-  private async saveImage(
-    base64Data: string,
-    mimeType: string,
-    prefix: string,
-    suffix?: string,
-  ): Promise<{ filePath: string; fileSize: number }> {
-    const dir = await this.ensureOutputDir();
-    const ext = mimeToExtension(mimeType);
-    const name = `${prefix}-${timestamp()}-${randomId()}${suffix || ""}${ext}`;
-    const filePath = path.join(dir, name);
-    const buffer = Buffer.from(base64Data, "base64");
-    await fs.writeFile(filePath, buffer);
-    return { filePath, fileSize: buffer.length };
   }
 
   // -------------------------------------------------------------------------
@@ -452,6 +475,7 @@ class NanoBanana2MCP {
   private buildResponse(
     savedImages: SavedImage[],
     returnInlineImage: boolean,
+    warnings: string[],
   ): CallToolResult {
     const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [];
 
@@ -459,6 +483,7 @@ class NanoBanana2MCP {
     const lines = savedImages.map((img) => `${img.filePath} (${formatBytes(img.fileSize)})`);
     const target = savedImages.length === 1 ? "this image" : "the first image";
     lines.push(`Use continue_editing to refine ${target}.`);
+    lines.push(...warnings);
     content.push({ type: "text", text: lines.join("\n") });
 
     // Inline images (if enabled)
@@ -480,27 +505,10 @@ class NanoBanana2MCP {
   // -------------------------------------------------------------------------
 
   private async generateImage(request: CallToolRequest): Promise<CallToolResult> {
-    const args = request.params.arguments as Record<string, unknown>;
-    const prompt = args.prompt as string;
-    if (!prompt) throw new McpError(ErrorCode.InvalidParams, "prompt is required");
-
-    const params = this.extractImageParams(args);
-
-    // Make multiple API calls for numberOfImages > 1 (API doesn't support batch)
-    const allSaved: SavedImage[] = [];
-    for (let i = 0; i < params.numberOfImages; i++) {
-      const response = await this.callGemini(prompt, params);
-      const suffix = params.numberOfImages > 1 ? `-${i + 1}` : "";
-      const saved = await this.processResponseSingle(response, "generated", suffix);
-      allSaved.push(...saved);
-    }
-
-    if (allSaved.length === 0) {
-      return { content: [{ type: "text", text: "No image was generated. Try rephrasing your prompt." }] };
-    }
-
-    this.lastImagePath = allSaved[0].filePath;
-    return this.buildResponse(allSaved, params.returnInlineImage);
+    const args = request.params.arguments ?? {};
+    const prompt = args.prompt;
+    if (typeof prompt !== "string" || !prompt) throw new McpError(ErrorCode.InvalidParams, "prompt is required");
+    return this.runImageRequests("generate_image", args, prompt, prompt, this.extractImageParams(args), []);
   }
 
   // -------------------------------------------------------------------------
@@ -508,13 +516,13 @@ class NanoBanana2MCP {
   // -------------------------------------------------------------------------
 
   private async editImage(request: CallToolRequest): Promise<CallToolResult> {
-    const args = request.params.arguments as Record<string, unknown>;
+    const args = request.params.arguments ?? {};
     const imagePath = args.imagePath as string;
-    const prompt = args.prompt as string;
+    const prompt = args.prompt;
     const referenceImages = (args.referenceImages as string[]) || [];
 
     if (!imagePath) throw new McpError(ErrorCode.InvalidParams, "imagePath is required");
-    if (!prompt) throw new McpError(ErrorCode.InvalidParams, "prompt is required");
+    if (typeof prompt !== "string" || !prompt) throw new McpError(ErrorCode.InvalidParams, "prompt is required");
 
     const params = this.extractImageParams(args);
     const model = getImageModel(params.modelId);
@@ -529,27 +537,20 @@ class NanoBanana2MCP {
 
     // Build parts: images first, then text prompt
     const parts: Part[] = [];
-    for (const p of allPaths) {
-      const data = await fs.readFile(p);
-      const mime = extensionToMime(path.extname(p).toLowerCase());
+    const inputs = allPaths.map((p) => ({ filePath: path.resolve(p), mimeType: extensionToMime(path.extname(p).toLowerCase()) }));
+    for (const { filePath, mimeType } of inputs) {
+      const data = await fs.readFile(filePath);
       parts.push({
         inlineData: {
           data: data.toString("base64"),
-          mimeType: mime,
+          mimeType,
         },
       });
     }
     parts.push({ text: prompt });
 
-    const response = await this.callGemini([{ role: "user", parts }], params);
-
-    const saved = await this.processResponseSingle(response, "edited", "");
-    if (saved.length === 0) {
-      return { content: [{ type: "text", text: "No edited image was produced. Try a different prompt." }] };
-    }
-
-    this.lastImagePath = saved[0].filePath;
-    return this.buildResponse(saved, params.returnInlineImage);
+    const tool = request.params.name === "continue_editing" ? "continue_editing" : "edit_image";
+    return this.runImageRequests(tool, args, prompt, [{ role: "user", parts }], params, inputs);
   }
 
   // -------------------------------------------------------------------------
@@ -581,6 +582,7 @@ class NanoBanana2MCP {
 
   private getConfigurationStatus(): CallToolResult {
     const backend = getBackend();
+    const historyPath = process.env.NANO_BANANA_HISTORY_DB?.trim();
     const modelId = getDefaultModelId();
     const defaultModel = getImageModel(modelId);
     const models = listImageModels(backend === "vertex" ? getVertexLocation() : undefined);
@@ -604,6 +606,7 @@ class NanoBanana2MCP {
       ...(models.length ? [] : ["- None at the configured location."]),
       `Output dir: ${getOutputDir()}`,
       `Inline images: ${resolveInlineImage(undefined)}`,
+      `SQLite history: ${historyPath ? `enabled (configured at ${historyPath})` : "disabled"}`,
     ];
     return { content: [{ type: "text", text: lines.join("\n") }] };
   }
@@ -643,36 +646,118 @@ class NanoBanana2MCP {
   // Process Gemini response → saved images
   // -------------------------------------------------------------------------
 
-  private async processResponseSingle(
-    response: Awaited<ReturnType<GoogleGenAI["models"]["generateContent"]>>,
-    prefix: string,
-    suffix: string,
-  ): Promise<SavedImage[]> {
-    const candidates = response.candidates || [];
+  private async runImageRequests(
+    tool: ImageTool,
+    args: Record<string, unknown>,
+    prompt: string,
+    contents: ContentListUnion,
+    params: ImageParams,
+    inputs: readonly HistoryInput[],
+  ): Promise<CallToolResult> {
+    const genAI = this.initGenAI();
+    const { modelId, aspectRatio, imageSize, thinkingLevel, returnInlineImage } = params;
+    const config: GenerateContentConfig = {
+      responseModalities: [Modality.IMAGE],
+      ...(isImageModel(modelId) && { imageConfig: { aspectRatio, imageSize } }),
+      ...(thinkingLevel && { thinkingConfig: { thinkingLevel } }),
+    };
+    const history = await this.startHistory(tool, args, prompt, params, inputs);
+    const generate = tool === "generate_image";
+    // Only generate_image repeats the API request for numberOfImages.
+    const requestCount = generate ? params.numberOfImages : 1;
     const saved: SavedImage[] = [];
+    const responseStatuses: ImageResponseStatus[] = [];
+    let failure: McpError | undefined;
+    let errorKind: RunErrorKind | undefined;
 
-    for (const candidate of candidates) {
-      const parts = candidate.content?.parts || [];
-      for (const part of parts) {
-        if (part.inlineData?.data) {
-          const mimeType = part.inlineData.mimeType || "image/png";
-          const { filePath, fileSize } = await this.saveImage(
-            part.inlineData.data,
-            mimeType,
-            prefix,
-            suffix,
-          );
-          saved.push({
-            filePath,
-            fileSize,
-            base64: part.inlineData.data,
-            mimeType,
-          });
+    for (let position = 1; position <= requestCount; position++) {
+      try {
+        errorKind = "history_write";
+        history?.startRequest(position, JSON.stringify(config));
+        errorKind = "api_error";
+        const response = await this.callGemini(genAI, contents, modelId, config, history, position);
+        const recorded = history?.recordResponse(position, response);
+        if (recorded) responseStatuses.push(recorded.status);
+        errorKind = "image_save";
+        const suffix = requestCount > 1 ? `-${position}` : "";
+        await this.saveResponseImages(recorded?.candidates ?? response.candidates ?? [], generate ? "generated" : "edited",
+          suffix, saved, history, position);
+        errorKind = undefined;
+      } catch (error) {
+        if (!history) throw error;
+        if (error instanceof McpError) {
+          failure = error;
+        } else {
+          const message = errorKind === "history_write"
+            ? "Could not record image history. Check the SQLite database. This image request was not sent."
+            : "Could not save an output image. Check the image output directory.";
+          failure = new McpError(ErrorCode.InternalError, message);
         }
+        break;
       }
     }
 
-    return saved;
+    const inputBlocked = responseStatuses.includes("input_blocked");
+    const outputBlocked = responseStatuses.includes("output_blocked") || responseStatuses.includes("mixed_response");
+    const issues = failure || responseStatuses.some((status) => status !== "image_received");
+    let status: RunStatus = "no_image";
+    if (saved.length) status = issues ? "partial_success" : "success";
+    else if (failure) status = "failed";
+    else if (inputBlocked) status = "input_blocked";
+    else if (outputBlocked) status = "output_blocked";
+    history?.finish(status, failure ? errorKind : undefined);
+
+    const warnings = [
+      ...(inputBlocked ? ["Google blocked an image request at the input stage."] : []),
+      ...(outputBlocked ? ["Google blocked one or more response candidates."] : []),
+    ];
+    const historyWarning = history?.warning;
+    if (historyWarning) warnings.push(historyWarning);
+    if (failure && !saved.length) {
+      if (!warnings.length) throw failure;
+      throw new McpError(failure.code, [failure.message, ...warnings].join("\n"));
+    }
+    if (!saved.length) {
+      const noImage = generate ? "No image was generated." : "No edited image was produced.";
+      const message = inputBlocked || outputBlocked ? noImage : `${noImage} Try ${generate ? "rephrasing your prompt" : "a different prompt"}.`;
+      return { content: [{ type: "text", text: [message, ...warnings].join("\n") }] };
+    }
+    if (failure) warnings.push(failure.message);
+    this.lastImagePath = saved[0].filePath;
+    return this.buildResponse(saved, returnInlineImage, warnings);
+  }
+
+  private async saveResponseImages(
+    candidates: Candidate[],
+    prefix: string,
+    suffix: string,
+    saved: SavedImage[],
+    history: HistoryRun | undefined,
+    requestPosition: number,
+  ): Promise<void> {
+    let position = 0;
+    for (const candidate of candidates) {
+      for (const part of candidate.content?.parts ?? []) {
+        const base64 = part.inlineData?.data;
+        if (!base64) continue;
+        const mimeType = part.inlineData?.mimeType || "image/png";
+        const dir = getOutputDir();
+        const name = `${prefix}-${timestamp()}-${randomId()}${suffix}${mimeToExtension(mimeType)}`;
+        const filePath = path.join(dir, name);
+        position++;
+        const reserved = history?.reserveOutput(requestPosition, position, filePath, mimeType);
+        const buffer = Buffer.from(base64, "base64");
+        try {
+          await fs.mkdir(dir, { recursive: true });
+          await fs.writeFile(filePath, buffer);
+        } catch (error) {
+          if (reserved) history?.finishOutput(requestPosition, position, null);
+          throw error;
+        }
+        if (reserved) history?.finishOutput(requestPosition, position, buffer.length);
+        saved.push({ filePath, fileSize: buffer.length, base64, mimeType });
+      }
+    }
   }
 
   // -------------------------------------------------------------------------

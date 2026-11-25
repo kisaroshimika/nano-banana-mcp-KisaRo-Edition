@@ -156,6 +156,19 @@ Get path and size of the last generated image.
 | `NANO_BANANA_MODEL` | `gemini-3.1-flash-image` | Model ID override for either backend |
 | `NANO_BANANA_OUTPUT_DIR` | `./generated_imgs` | Image save directory |
 | `NANO_BANANA_INLINE_IMAGE` | `true` | Default for `returnInlineImage` |
+| `NANO_BANANA_HISTORY_DB` | Disabled | Absolute SQLite file path for optional image history |
+
+## SQLite image history
+
+With Node.js 22.13 or newer, add the following line to the existing `[mcp_servers.nano_banana_2_vertex.env]` section in Codex's `config.toml`, then restart Codex.
+
+```toml
+NANO_BANANA_HISTORY_DB = 'C:\LLM\_LocalTools\MCP\nano-banana-2-mcp\history\nano-banana-history.sqlite3'
+```
+
+`get_configuration_status` reports the configured path. The server creates the database when the first validated image request is ready to run. The database records the exact prompt, model, request settings, ordered input paths, and saved output paths. It also keeps zero-image requests and any structured safety reason codes Google provides. Keep the database outside version control because it contains prompts and local paths.
+
+If SQLite cannot record the request, the server stops before that API call. If a history write fails after the API returns, the server still tries to save the image and reports any incomplete history. Remove the variable and restart Codex to disable recording. The existing database stays on disk.
 
 ## Choosing a model per call
 

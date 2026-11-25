@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -15,11 +16,59 @@ const modelRequests = {
   "switch-small": { model: "gemini-3.1-flash-image", size: "512", thinking: "MINIMAL" },
 };
 
+function imageCandidate() {
+  return { finishReason: "STOP", content: { parts: [{ inlineData: { mimeType: "image/png", data: "AQID" } }] } };
+}
+
+const historyCalls = new Map();
+
+async function mockHistoryResponse(prompt, parts, config) {
+  appendFileSync(process.env.NANO_BANANA_TEST_HISTORY_CALLS, JSON.stringify({
+    prompt, mimeTypes: parts.slice(0, -1).map((part) => part.inlineData.mimeType), config,
+  }) + "\n");
+  const count = (historyCalls.get(prompt) ?? 0) + 1;
+  historyCalls.set(prompt, count);
+  if (prompt === "history-input-block") {
+    return Response.json({ promptFeedback: { blockReason: "IMAGE_SAFETY", blockReasonMessage: "test-private-block-message" } });
+  }
+  if (prompt === "history-output-block") {
+    return Response.json({ candidates: [{ finishReason: "IMAGE_PROHIBITED_CONTENT" }] });
+  }
+  if (prompt === "history-no-image") {
+    return Response.json({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "test-private-response" }] } }] });
+  }
+  if (prompt === "history-error" || (prompt === "history-partial" && count === 2)) {
+    return Response.json({ error: { message: "test-private-api-error" } }, { status: 403 });
+  }
+  if (prompt === "history-mixed") {
+    return Response.json({ candidates: [imageCandidate(), { finishReason: "IMAGE_SAFETY" }] });
+  }
+  if (prompt === "history-multiple-outputs") {
+    return Response.json({ candidates: [imageCandidate(), imageCandidate()] });
+  }
+  if (prompt === "history-interrupted") return new Promise(() => {});
+  if (prompt === "history-post-db-error" || prompt === "history-second-db-error") {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(process.env.NANO_BANANA_HISTORY_DB);
+    if (prompt === "history-post-db-error") {
+      db.exec(`CREATE TRIGGER deny_output BEFORE INSERT ON outputs BEGIN SELECT RAISE(ABORT, 'test-private-db-error'); END;`);
+    } else {
+      db.exec(`CREATE TRIGGER deny_second BEFORE INSERT ON requests WHEN NEW.position > 1
+        BEGIN SELECT RAISE(ABORT, 'test-private-db-error'); END;`);
+    }
+    db.close();
+  }
+  return Response.json({ candidates: [imageCandidate()] });
+}
+
 globalThis.fetch = async (url, request) => {
   const headers = new Headers(request.headers);
   const { contents, generationConfig } = JSON.parse(request.body);
   const { role, parts } = contents[0];
   const prompt = parts.at(-1).text;
+  if (process.env.NANO_BANANA_TEST_HISTORY_CALLS) {
+    return mockHistoryResponse(prompt, parts, generationConfig);
+  }
   const expected = modelRequests[prompt] ?? {
     model: "gemini-3.1-flash-image",
     size: "1K",
